@@ -1,0 +1,24 @@
+﻿# Entornos de Python
+.venv/
+venv/
+env/
+
+# Archivos generados
+__pycache__/
+*.py[cod]
+*.pyo
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secretos y configuracion local
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Archivos del sistema operativo
+.DS_Store
+Thumbs.db
+Desktop.ini
