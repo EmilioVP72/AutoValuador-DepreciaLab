@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from scipy import stats
 import streamlit as st
+import streamlit.components.v1 as components
 
 from src.data_pipeline import (
     CURRENCY_CONFIG,
@@ -27,14 +30,81 @@ from src.stats_engine import (
 )
 
 st.set_page_config(
-    page_title="AutoValuador & DepreciaLab IQ | Inteligencia de Datos",
-    page_icon="📊",
+    page_title="AutoValuador | Mercado automotriz",
+    page_icon="A",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 # Paleta editorial minimalista en tonos claros y legibles
-MINIMAL_PALETTE = ["#765744", "#B08A68", "#39423D", "#A9A39A", "#B36B52", "#6F7D75"]
+MINIMAL_PALETTE = ["#137C73", "#203B57", "#C89748", "#758397", "#608C87", "#A96B57"]
+
+SURVEY_SCALES = {
+    "Usabilidad": [
+        ("usabilidad_1", "Pude encontrar con facilidad la secci\u00f3n que necesitaba."),
+        ("usabilidad_2", "La navegaci\u00f3n entre los apartados me result\u00f3 clara."),
+        ("usabilidad_3", "Entend\u00ed qu\u00e9 significan los resultados y las gr\u00e1ficas."),
+        ("usabilidad_4", "Pude filtrar y consultar los datos sin dificultad."),
+    ],
+    "Utilidad para la decisi\u00f3n": [
+        ("utilidad_1", "El sistema me ayud\u00f3 a estimar un precio razonable para un veh\u00edculo."),
+        ("utilidad_2", "Comparar el precio publicado con el estimado me ayud\u00f3 a detectar oportunidades."),
+        ("utilidad_3", "La informaci\u00f3n de depreciaci\u00f3n me ayud\u00f3 a valorar una posible reventa."),
+        ("utilidad_4", "La informaci\u00f3n presentada ser\u00eda \u00fatil para decidir una compra o venta."),
+    ],
+    "Transparencia y comprensi\u00f3n": [
+        ("transparencia_1", "Las explicaciones estad\u00edsticas me ayudaron a comprender los resultados."),
+        ("transparencia_2", "Puedo identificar qu\u00e9 factores influyen en la valoraci\u00f3n."),
+        ("transparencia_3", "Los intervalos me ayudan a entender la incertidumbre de la estimaci\u00f3n."),
+        ("transparencia_4", "Puedo distinguir una estimaci\u00f3n del precio real garantizado."),
+    ],
+}
+
+
+def _alpha_from_complete_items(items: pd.DataFrame) -> float | None:
+    """Calcula alfa de Cronbach sobre respuestas completas de una sola escala."""
+    k = items.shape[1]
+    if k < 2 or len(items) < 2:
+        return None
+    total_variance = float(items.sum(axis=1).var(ddof=1))
+    if not np.isfinite(total_variance) or total_variance <= 0:
+        return None
+    item_variances = items.var(axis=0, ddof=1)
+    alpha = (k / (k - 1)) * (1 - float(item_variances.sum()) / total_variance)
+    return float(alpha) if np.isfinite(alpha) else None
+
+
+def analyze_cronbach_scale(raw_items: pd.DataFrame) -> dict:
+    """Valida respuestas 1-5, calcula alfa por escala y genera diagn\u00f3sticos por reactivo."""
+    numeric = raw_items.apply(pd.to_numeric, errors="coerce")
+    non_numeric = raw_items.notna() & numeric.isna()
+    outside_range = numeric.notna() & ~numeric.apply(lambda col: col.between(1, 5))
+    invalid_mask = non_numeric | outside_range
+    clean = numeric.mask(outside_range)
+    complete = clean.dropna()
+    alpha = _alpha_from_complete_items(complete)
+    diagnostics = []
+    for item in complete.columns:
+        others = complete.drop(columns=item)
+        reduced_alpha = _alpha_from_complete_items(others) if others.shape[1] >= 2 else None
+        corrected_total = others.sum(axis=1)
+        correlation = complete[item].corr(corrected_total) if corrected_total.nunique() > 1 else np.nan
+        diagnostics.append({
+            "Reactivo": item,
+            "Correlaci\u00f3n con resto de la escala": correlation,
+            "Alfa si se retira": reduced_alpha,
+        })
+    return {
+        "alpha": alpha,
+        "complete": complete,
+        "complete_n": len(complete),
+        "incomplete_n": int((clean.isna().any(axis=1) & ~invalid_mask.any(axis=1)).sum()),
+        "invalid_n": int(invalid_mask.any(axis=1).sum()),
+        "diagnostics": pd.DataFrame(
+            diagnostics,
+            columns=["Reactivo", "Correlaci\u00f3n con resto de la escala", "Alfa si se retira"],
+        ),
+    }
 
 # =============================================================================
 # ESTILO EDITORIAL C?LIDO
@@ -42,9 +112,9 @@ MINIMAL_PALETTE = ["#765744", "#B08A68", "#39423D", "#A9A39A", "#B36B52", "#6F7D
 st.markdown(
     """
     <style>
-    :root { --ink:#24211E; --muted:#77716A; --paper:#F5F2EC; --surface:#FFFEFC; --line:#E6E0D7; --coffee:#765744; --coffee-dark:#49372B; }
-    .stApp { background:#F5F2EC; color:#24211E; }
-    section[data-testid="stSidebar"] { background:#EEE9E1; border-right:1px solid #DED6CB; }
+    :root { --ink:#172638; --muted:#687789; --paper:#F4F6F7; --surface:#FFFFFF; --line:#DCE3E8; --accent:#137C73; --nav:#142437; }
+    .stApp { background:var(--paper); color:var(--ink); }
+    section[data-testid="stSidebar"] { background:var(--nav); border-right:1px solid #22364B; }
     section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
     section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] *,
     section[data-testid="stSidebar"] [data-testid="stWidgetLabel"],
@@ -54,52 +124,55 @@ st.markdown(
     section[data-testid="stSidebar"] [data-testid="stToggle"] label,
     section[data-testid="stSidebar"] [data-testid="stToggle"] label *,
     section[data-testid="stSidebar"] [data-testid="stMetricLabel"],
-    section[data-testid="stSidebar"] [data-testid="stMetricLabel"] *,
     section[data-testid="stSidebar"] [data-testid="stMetricValue"],
-    section[data-testid="stSidebar"] [data-testid="stMetricValue"] *,
     section[data-testid="stSidebar"] [data-testid="stMetricDelta"],
-    section[data-testid="stSidebar"] [data-testid="stMetricDelta"] *,
-    section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
-        color:#302923 !important;
-    }
+    section[data-testid="stSidebar"] [data-testid="stCaptionContainer"],
     section[data-testid="stSidebar"] p,
-    section[data-testid="stSidebar"] label,
     section[data-testid="stSidebar"] summary,
-    section[data-testid="stSidebar"] small,
-    section[data-testid="stSidebar"] [data-baseweb="select"] span {
-        color:#302923 !important;
-    }
-    section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] { color:#6F685F !important; }
-    section[data-testid="stSidebar"] input,
-    section[data-testid="stSidebar"] [data-baseweb="select"] * { color:#302923 !important; }
-    .block-container { padding-top:2rem; padding-bottom:3rem; max-width:1450px; }
-    .hero-box { background:linear-gradient(120deg,#302923 0%,#49372B 65%,#654B39 100%); border:1px solid #5B493D; border-radius:20px; padding:2rem 2.2rem; margin-bottom:1.2rem; box-shadow:0 14px 34px rgba(48,41,35,.12); }
-    .hero-title { font-size:clamp(1.7rem,3vw,2.35rem); font-weight:650; color:#FBF8F2; margin:0 0 .3rem; letter-spacing:-.04em; }
-    .hero-sub { font-size:.96rem; color:#E2D8CC; margin:0; line-height:1.65; max-width:900px; }
-    .method-pill { display:inline-block; background:rgba(255,255,255,.08); color:#F2EAE0; border:1px solid rgba(255,255,255,.18); border-radius:999px; padding:.24rem .72rem; font-size:.72rem; margin:.7rem .35rem 0 0; }
-    .kpi-card { background:#FFFEFC; border:1px solid #E6E0D7; border-radius:15px; padding:1.05rem 1.15rem; box-shadow:0 5px 16px rgba(54,45,36,.035); height:100%; }
-    .kpi-label { font-size:.70rem; font-weight:600; text-transform:uppercase; letter-spacing:.08em; color:#827A71; margin-bottom:.25rem; }
-    .kpi-value { font-size:1.42rem; font-weight:650; color:#302923; margin-bottom:.18rem; letter-spacing:-.025em; }
-    .kpi-delta { font-size:.78rem; color:#77716A; }
-    .verdict-pass,.verdict-warn,.verdict-danger { border-radius:12px; padding:.9rem 1.1rem; margin:.65rem 0; font-size:.92rem; line-height:1.55; }
-    .verdict-pass { background:#EEF2EC; border:1px solid #DCE4D9; border-left:3px solid #66746A; color:#344338; }
-    .verdict-warn { background:#F1ECE4; border:1px solid #E5DACC; border-left:3px solid #A57B55; color:#49372B; }
-    .verdict-danger { background:#F7ECE8; border:1px solid #EBD8D0; border-left:3px solid #B36B52; color:#653F33; }
-    .verdict-pass code,.verdict-warn code,.verdict-danger code { background:rgba(73,55,43,.08); color:#302923; padding:.1rem .35rem; border-radius:4px; font-size:.84rem; }
-    h1,h2,h3,h4 { color:#302923 !important; letter-spacing:-.025em; }
-    [data-testid="stCaptionContainer"] { color:#77716A; }
-    [data-testid="stVerticalBlockBorderWrapper"] { border-color:#E6E0D7 !important; border-radius:16px !important; background:#FFFEFC; }
-    div[data-testid="stSelectbox"]>div,div[data-testid="stNumberInput"]>div,div[data-testid="stTextInput"]>div { border-radius:10px; }
-    .stButton>button,[data-testid="stDownloadButton"] button { border-radius:10px; }
-    div[data-testid="stDataFrame"] { border:1px solid #E6E0D7; border-radius:13px; overflow:hidden; background:#FFFEFC; }
-    .minimal-table-wrap { border:1px solid #E6E0D7; border-radius:13px; overflow-x:auto; background:#FFFEFC; margin:.4rem 0 .9rem; }
-    table.minimal-table { width:100%; border-collapse:collapse; font-size:.86rem; color:#39342F; background:#FFFEFC; }
-    table.minimal-table thead tr { background:#F0ECE5; border-bottom:1px solid #E6E0D7; }
-    table.minimal-table th { text-align:left; padding:.62rem .85rem; font-weight:600; font-size:.76rem; text-transform:uppercase; letter-spacing:.04em; color:#77716A; white-space:nowrap; }
-    table.minimal-table td { padding:.58rem .85rem; border-bottom:1px solid #F0ECE5; color:#302923; }
+    section[data-testid="stSidebar"] small { color:#EAF0F5 !important; }
+    section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] { color:#AAB8C7 !important; }
+    section[data-testid="stSidebar"] [data-testid="stRadio"] label { border-radius:8px; padding:.38rem .55rem; transition:background .15s ease; }
+    section[data-testid="stSidebar"] [data-testid="stRadio"] label:hover { background:#20364D; }
+    section[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) { background:#1B3C4B; color:#FFFFFF !important; box-shadow:inset 3px 0 #45B5A4; }
+    section[data-testid="stSidebar"] [data-baseweb="select"] > div,
+    section[data-testid="stSidebar"] input { background:#FFFFFF !important; color:#172638 !important; border-color:#526477 !important; }
+    section[data-testid="stSidebar"] [data-baseweb="select"] * { color:#172638 !important; }
+    section[data-testid="stSidebar"] hr { border-color:#304357; }
+    .block-container { padding-top:1.8rem; padding-bottom:2.6rem; max-width:1460px; }
+    .hero-box { background:transparent; border:0; border-bottom:1px solid var(--line); border-radius:0; padding:.15rem 0 1.1rem; margin-bottom:1.25rem; box-shadow:none; }
+    .hero-title { font-size:clamp(1.7rem,2.7vw,2.15rem); font-weight:640; color:var(--ink); margin:0 0 .25rem; letter-spacing:-.04em; }
+    .hero-sub { font-size:.9rem; color:var(--muted); margin:0; line-height:1.5; max-width:850px; }
+    .method-pill { display:none; }
+    .kpi-card { background:#FFFFFF; border:1px solid var(--line); border-left:3px solid #137C73; border-radius:8px; padding:.85rem 1rem; box-shadow:none; height:100%; }
+    .kpi-label { font-size:.67rem; font-weight:650; text-transform:uppercase; letter-spacing:.075em; color:#687789; margin-bottom:.32rem; }
+    .kpi-value { font-size:1.35rem; font-weight:650; color:var(--ink); margin-bottom:.15rem; letter-spacing:-.03em; }
+    .kpi-delta { font-size:.76rem; color:var(--muted); }
+    .verdict-pass,.verdict-warn,.verdict-danger { border-radius:7px; padding:.7rem .85rem; margin:.45rem 0; font-size:.87rem; line-height:1.5; }
+    .verdict-pass { background:#EDF6F3; border:1px solid #D5E8E2; border-left:3px solid #137C73; color:#24463F; }
+    .verdict-warn { background:#FBF5E9; border:1px solid #EDE2C9; border-left:3px solid #C89748; color:#554627; }
+    .verdict-danger { background:#FAF0ED; border:1px solid #EBDAD4; border-left:3px solid #A96B57; color:#5E3C34; }
+    .verdict-pass code,.verdict-warn code,.verdict-danger code { background:rgba(23,38,56,.06); color:var(--ink); padding:.1rem .3rem; border-radius:4px; font-size:.82rem; }
+    h1,h2,h3,h4 { color:var(--ink) !important; letter-spacing:-.025em; }
+    [data-testid="stCaptionContainer"] { color:var(--muted); }
+    [data-testid="stVerticalBlockBorderWrapper"] { border-color:var(--line) !important; border-radius:9px !important; background:#FFFFFF; box-shadow:none !important; }
+    div[data-testid="stSelectbox"]>div,div[data-testid="stNumberInput"]>div,div[data-testid="stTextInput"]>div { border-radius:7px; }
+    .stButton>button,[data-testid="stDownloadButton"] button { border-radius:7px; font-weight:560; border-color:#CBD5DD; }
+    .stButton>button[kind="primary"] { background:#137C73; border-color:#137C73; color:#FFFFFF; }
+    .stButton>button:hover,[data-testid="stDownloadButton"] button:hover { border-color:#137C73; color:#137C73; }
+    div[data-testid="stDataFrame"] { border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#FFFFFF; }
+    .minimal-table-wrap { border:1px solid var(--line); border-radius:8px; overflow-x:auto; background:#FFFFFF; margin:.35rem 0 .8rem; }
+    table.minimal-table { width:100%; border-collapse:collapse; font-size:.84rem; color:var(--ink); background:#FFFFFF; }
+    table.minimal-table thead tr { background:#F1F4F5; border-bottom:1px solid var(--line); }
+    table.minimal-table th { text-align:left; padding:.58rem .8rem; font-weight:600; font-size:.72rem; text-transform:uppercase; letter-spacing:.045em; color:#687789; white-space:nowrap; }
+    table.minimal-table td { padding:.54rem .8rem; border-bottom:1px solid #E9EEF1; color:var(--ink); }
     table.minimal-table tbody tr:last-child td { border-bottom:none; }
-    table.minimal-table tbody tr:hover { background:#F7F4EF; }
-    @media(max-width:700px) { .block-container{padding-left:1rem;padding-right:1rem}.hero-box{padding:1.4rem;border-radius:15px} }
+    table.minimal-table tbody tr:hover { background:#F7F9F9; }
+    .method-callout { background:#EDF5F3; border:1px solid #D5E8E2; border-left:4px solid #137C73; border-radius:8px; padding:.9rem 1rem; margin:.5rem 0 1rem; color:#172638; line-height:1.55; }
+    .method-callout-muted { background:#F1F4F6; border:1px solid #DCE3E8; border-radius:8px; padding:.85rem 1rem; color:#4F6172; line-height:1.55; }
+    .method-kicker { color:#137C73; text-transform:uppercase; font-size:.7rem; font-weight:700; letter-spacing:.08em; margin-bottom:.25rem; }
+    [data-testid="stTabs"] button[aria-selected="true"] { color:#137C73 !important; }
+    [data-testid="stTabs"] button[aria-selected="true"] p { color:#137C73 !important; }
+    @media(max-width:700px) { .block-container{padding-left:1rem;padding-right:1rem}.hero-box{padding:.1rem 0 1rem}.kpi-card{padding:.75rem} }
     </style>
     """,
     unsafe_allow_html=True,
@@ -130,27 +203,145 @@ def cached_depreciation_suite(exclude_motos: bool, deduplicate_v3: bool):
 
 
 def style_fig(fig: go.Figure, height: int = 395) -> go.Figure:
-    """Aplica el tema c?lido editorial a las gr?ficas y mejora la exploraci?n visual."""
+    """Aplica el tema visual de la app a gr?ficas estad?sticas avanzadas."""
     fig.update_layout(
-        template="simple_white", height=height, paper_bgcolor="#FFFEFC", plot_bgcolor="#FFFEFC",
-        margin=dict(l=28, r=24, t=118, b=52),
-        font=dict(family="Inter, system-ui, -apple-system, sans-serif", color="#514A43", size=12),
-        title=dict(font=dict(color="#302923", size=14), x=0.02, y=0.97, xanchor="left", yanchor="top"),
+        template="plotly_white", height=height, paper_bgcolor="#FFFFFF", plot_bgcolor="#FFFFFF",
+        margin=dict(l=28, r=24, t=78, b=48),
+        font=dict(family="Inter, system-ui, -apple-system, sans-serif", color="#4F6172", size=12),
+        title=dict(font=dict(color="#172638", size=14), x=0.02, y=0.98, xanchor="left", yanchor="top"),
         colorway=MINIMAL_PALETTE,
-        legend=dict(orientation="h", yanchor="bottom", y=1.18, xanchor="left", x=0.02,
-                    entrywidth=0.30, entrywidthmode="fraction", bgcolor="rgba(255,254,252,.92)",
-                    font=dict(color="#514A43", size=10)),
-        hoverlabel=dict(bgcolor="#302923", bordercolor="#302923", font=dict(color="#FFFEFC", size=12)),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0.02,
+                    bgcolor="rgba(255,255,255,.9)", font=dict(color="#4F6172", size=10)),
+        hoverlabel=dict(bgcolor="#172638", bordercolor="#172638", font=dict(color="#FFFFFF", size=12)),
         hovermode="closest", dragmode="zoom",
     )
-    fig.update_xaxes(showgrid=True, gridcolor="#EEE9E1", linecolor="#DDD5CB", zerolinecolor="#DED6CB",
-                     tickfont=dict(color="#77716A"), title_font=dict(color="#514A43"),
-                     showspikes=True, spikethickness=1, spikecolor="#B08A68")
-    fig.update_yaxes(showgrid=True, gridcolor="#EEE9E1", linecolor="#DDD5CB", zerolinecolor="#DED6CB",
-                     tickfont=dict(color="#77716A"), title_font=dict(color="#514A43"),
-                     showspikes=True, spikethickness=1, spikecolor="#B08A68")
+    fig.update_xaxes(showgrid=True, gridcolor="#E9EEF1", linecolor="#D5DEE4", zerolinecolor="#D5DEE4",
+                     tickfont=dict(color="#687789"), title_font=dict(color="#4F6172"), showspikes=False)
+    fig.update_yaxes(showgrid=True, gridcolor="#E9EEF1", linecolor="#D5DEE4", zerolinecolor="#D5DEE4",
+                     tickfont=dict(color="#687789"), title_font=dict(color="#4F6172"), showspikes=False)
     return fig
 
+
+def _chart_values(values):
+    if values is None:
+        return []
+    if isinstance(values, dict) and "bdata" in values:
+        return []
+    if isinstance(values, np.ndarray):
+        values = values.tolist()
+    elif not isinstance(values, (list, tuple)):
+        try:
+            values = list(values)
+        except TypeError:
+            values = [values]
+    result = []
+    for value in values:
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, (int, float)) and not np.isfinite(value):
+            value = None
+        elif not isinstance(value, (str, int, float, bool, type(None))):
+            value = str(value)
+        result.append(value)
+    return result
+
+
+def _google_chart_config(fig: go.Figure):
+    """Convierte gr?ficas comunes de Plotly a tablas de Google Charts."""
+    figure = fig.to_plotly_json()
+    traces = figure.get("data", [])
+    layout = figure.get("layout", {})
+    histogram_traces = [trace for trace in traces if trace.get("type") == "histogram"]
+    if histogram_traces and len(histogram_traces) == 1 and all(
+        trace.get("type") in {"histogram", "box"} for trace in traces
+    ):
+        hist_x = _chart_values(histogram_traces[0].get("x"))
+        values = [v for v in hist_x if isinstance(v, (int, float))]
+        if not values:
+            hist_y = _chart_values(histogram_traces[0].get("y"))
+            values = [v for v in hist_y if isinstance(v, (int, float))]
+        if values:
+            return {"kind": "histogram", "values": values, "title": layout.get("title", {}).get("text", ""),
+                    "xTitle": layout.get("xaxis", {}).get("title", {}).get("text", ""),
+                    "yTitle": layout.get("yaxis", {}).get("title", {}).get("text", "")}
+        return None
+
+    traces = [trace for trace in traces if trace.get("type") in {"scatter", "bar"}]
+    if not traces or len(traces) != len(figure.get("data", [])):
+        return None
+    columns = []
+    rows = {}
+    is_bar = all(trace.get("type") == "bar" for trace in traces)
+    has_lines = False
+    numerical_x = True
+    for index, trace in enumerate(traces):
+        xs, ys = _chart_values(trace.get("x")), _chart_values(trace.get("y"))
+        if not xs and ys and trace.get("type") == "bar":
+            xs = [str(i + 1) for i in range(len(ys))]
+        if len(xs) != len(ys) or not xs:
+            return None
+        columns.append(str(trace.get("name") or f"Serie {index + 1}"))
+        has_lines = has_lines or "lines" in str(trace.get("mode", ""))
+        for x, y in zip(xs, ys):
+            if x is None:
+                continue
+            numerical_x = numerical_x and isinstance(x, (int, float))
+            key = json.dumps(x, ensure_ascii=False, sort_keys=True)
+            if key not in rows:
+                rows[key] = [x] + [None] * len(traces)
+            rows[key][index + 1] = y
+    if not rows:
+        return None
+    return {"kind": "bar" if is_bar else ("scatter" if numerical_x and not has_lines else "line"),
+            "columns": columns, "rows": list(rows.values()), "hasLines": has_lines, "numericX": numerical_x,
+            "title": layout.get("title", {}).get("text", ""),
+            "xTitle": layout.get("xaxis", {}).get("title", {}).get("text", ""),
+            "yTitle": layout.get("yaxis", {}).get("title", {}).get("text", "")}
+
+
+def render_chart(fig: go.Figure, height: int = 395) -> None:
+    """Renderiza gr?ficas comunes con Google Charts y avanzadas con Plotly."""
+    config = _google_chart_config(fig)
+    if config is not None:
+        payload = json.dumps(config, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+        html = f'''<!doctype html><html><head><meta charset="utf-8">
+        <script src="https://www.gstatic.com/charts/loader.js"></script>
+        <style>html,body,#chart{{margin:0;width:100%;height:100%;font-family:Arial,sans-serif}}body{{overflow:hidden}}</style>
+        </head><body><div id="chart"></div><script>
+        const cfg={payload};
+        google.charts.load('current',{{packages:['corechart']}});
+        google.charts.setOnLoadCallback(drawChart);
+        function drawChart(){{
+          const data=new google.visualization.DataTable();
+          if(cfg.kind==='histogram'){{data.addColumn('number',cfg.xTitle||'Valor');data.addRows(cfg.values.map(v=>[v]));}}
+          else{{data.addColumn(cfg.numericX?'number':'string',cfg.xTitle||'');cfg.columns.forEach(c=>data.addColumn('number',c));data.addRows(cfg.rows);}}
+          const options={{
+            backgroundColor:'transparent',fontName:'Arial',fontSize:11,
+            title:cfg.title||'',titleTextStyle:{{color:'#172638',fontSize:14,bold:false}},
+            legend:cfg.columns&&cfg.columns.length>1?{{position:'top',textStyle:{{color:'#687789',fontSize:10}}}}:{{position:'none'}},
+            chartArea:{{left:62,top:cfg.title?42:22,width:'84%',height:'72%'}},
+            hAxis:{{title:cfg.xTitle||'',textStyle:{{color:'#687789',fontSize:10}},titleTextStyle:{{color:'#4F6172',fontSize:11}},gridlines:{{color:'#EDF0F4'}},baselineColor:'#DDE3EB'}},
+            vAxis:{{title:cfg.yTitle||'',textStyle:{{color:'#687789',fontSize:10}},titleTextStyle:{{color:'#4F6172',fontSize:11}},gridlines:{{color:'#EDF0F4'}},baselineColor:'#DDE3EB'}},
+            colors:['#137C73','#203B57','#C89748','#758397','#608C87','#A96B57'],
+            pointSize:cfg.kind==='scatter'?3:0,lineWidth:2,areaOpacity:0.12,
+            tooltip:{{textStyle:{{fontSize:11}}}}
+          }};
+          let chart;
+          if(cfg.kind==='histogram')chart=new google.visualization.Histogram(document.getElementById('chart'));
+          else if(cfg.kind==='bar')chart=new google.visualization.ColumnChart(document.getElementById('chart'));
+          else if(cfg.kind==='scatter')chart=new google.visualization.ScatterChart(document.getElementById('chart'));
+          else chart=new google.visualization.LineChart(document.getElementById('chart'));
+          chart.draw(data,options);
+          window.addEventListener('resize',()=>chart.draw(data,options));
+        }}
+        </script></body></html>'''
+        components.html(html, height=height, scrolling=False)
+        return
+    st.plotly_chart(
+        style_fig(fig, height), width="stretch", theme=None,
+        config={"displaylogo": False, "displayModeBar": False, "scrollZoom": False,
+                "toImageButtonOptions": {"format": "png", "filename": "autovalor-grafica", "scale": 2}},
+    )
 
 def compact_deal_legend(fig: go.Figure) -> go.Figure:
     """Acorta las categorías extensas en la leyenda de las gráficas de oportunidades."""
@@ -170,23 +361,15 @@ def compact_deal_legend(fig: go.Figure) -> go.Figure:
     return fig
 
 
-def render_chart(fig: go.Figure, height: int = 395) -> None:
-    st.plotly_chart(
-        style_fig(fig, height), width="stretch", theme=None,
-        config={"displaylogo": False, "displayModeBar": True, "scrollZoom": True,
-                "modeBarButtonsToAdd": ["select2d", "lasso2d", "drawline", "drawopenpath", "eraseshape", "resetScale2d"],
-                "toImageButtonOptions": {"format": "png", "filename": "autovalor-grafica", "scale": 2}},
-    )
-
 
 def render_clean_table(df: pd.DataFrame, max_height: int | None = None) -> None:
     """Renderiza tablas resumen con estética clara minimalista garantizada."""
     if max_height is not None and len(df) > 12:
         styled = df.style.set_properties(
             **{
-                "background-color": "#FFFEFC",
-                "color": "#302923",
-                "border-color": "#E6E0D7",
+                "background-color": "#FFFFFF",
+                "color": "#182230",
+                "border-color": "#E3E8EF",
             }
         )
         st.dataframe(styled, width="stretch", hide_index=True, height=max_height)
@@ -214,22 +397,23 @@ def render_kpi(label: str, value: str, subtitle: str = "") -> None:
 # =============================================================================
 with st.sidebar:
     st.markdown("### AutoValuador")
-    st.caption("INTELIGENCIA DE MERCADO AUTOMOTRIZ")
+    st.caption("Mercado automotriz")
     active_section = st.radio(
         "Secciones",
-        ["Datos", "Tasador", "Oportunidades", "Depreciacion", "Hipotesis"],
+        ["Datos", "Tasador", "Oportunidades", "Depreciacion", "Hipotesis", "Metodos", "Encuesta"],
         format_func=lambda section: {
-            "Datos": "01  |  Calidad de datos",
-            "Tasador": "02  |  Tasador inteligente",
-            "Oportunidades": "03  |  Oportunidades",
-            "Depreciacion": "04  |  Depreciacion",
-            "Hipotesis": "05  |  Laboratorio de hipotesis",
+            "Datos": "Datos",
+            "Tasador": "Tasador",
+            "Oportunidades": "Mercado",
+            "Depreciacion": "Depreciaci\u00f3n",
+            "Hipotesis": "An\u00e1lisis estad\u00edstico",
+            "Metodos": "M\u00e9todos",
+            "Encuesta": "Encuesta",
         }[section],
         label_visibility="collapsed",
     )
     st.markdown("---")
     st.markdown("#### Preferencias")
-    st.markdown("#### Divisa")
     currency = st.selectbox(
         "Divisa de visualización",
         options=list(CURRENCY_CONFIG.keys()),
@@ -247,14 +431,14 @@ with st.sidebar:
         )
 
     st.markdown("---")
-    st.markdown("#### Preparacion de datos")
+    st.markdown("#### Datos")
     exclude_motos = st.toggle(
         "Aislar automóviles en car data.csv",
         value=True,
         help="Filtra las motocicletas infiltradas en car data.csv (Royal Enfield, KTM, Bajaj, Yamaha, etc.) para no sesgar las curvas de depreciación automotriz.",
     )
     deduplicate_v3 = st.toggle(
-        "Eliminar duplicados en v3",
+        "Quitar duplicados",
         value=True,
         help="Remueve 1,202 registros idénticos re-publicados por agencias para evitar sobreajuste.",
     )
@@ -265,8 +449,8 @@ with st.sidebar:
         dep_suite = cached_depreciation_suite(exclude_motos, deduplicate_v3)
 
     st.markdown("---")
-    st.markdown("#### Muestra activa")
-    st.caption("Dataset: `vehicle-dataset-from-cardekho`")
+    st.markdown("#### Muestra")
+    st.caption("Conjunto de datos activo")
     st.metric("Mercado (v3)", f"{len(d3_df):,} autos", f"-{audit.d3_duplicates_removed:,} duplicados")
     st.metric(
         "Depreciación (car data)",
@@ -292,21 +476,23 @@ section_titles = {
     "Oportunidades": "Oportunidades de mercado",
     "Depreciacion": "Analisis de depreciacion",
     "Hipotesis": "Laboratorio de hipotesis",
+    "Metodos": "M\u00e9todos estad\u00edsticos",
+    "Encuesta": "Encuesta y fiabilidad",
 }
 section_descriptions = {
-    "Datos": "Conoce la muestra, revisa su calidad y explora la distribucion del mercado.",
-    "Tasador": "Estima el valor de un vehiculo con modelos estadisticos y de aprendizaje automatico.",
-    "Oportunidades": "Encuentra vehiculos cuyo precio se aleja de la referencia estimada.",
-    "Depreciacion": "Compara la evolucion del valor y simula escenarios de reventa.",
-    "Hipotesis": "Contrasta preguntas de negocio con pruebas estadisticas adecuadas.",
+    "Datos": "Calidad y distribuci\u00f3n de la muestra.",
+    "Tasador": "Estimaci\u00f3n del valor de un veh\u00edculo.",
+    "Oportunidades": "Veh\u00edculos con precios fuera de referencia.",
+    "Depreciacion": "Depreciaci\u00f3n y escenarios de reventa.",
+    "Hipotesis": "Pruebas estad\u00edsticas para preguntas de negocio.",
+    "Metodos": "Gu\u00eda paso a paso de los m\u00e9todos y criterios del sistema.",
+    "Encuesta": "Cuestionario de evaluaci\u00f3n del sistema y fiabilidad de sus escalas.",
 }
 st.markdown(
     f"""
     <div class="hero-box">
         <div class="hero-title">{section_titles[active_section]}</div>
         <p class="hero-sub">{section_descriptions[active_section]}</p>
-        <div><span class="method-pill">AutoValuador / DepreciaLab</span>
-        <span class="method-pill">Analisis de datos automotriz</span></div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -317,11 +503,8 @@ st.markdown(
 # MÓDULO 1: CALIDAD DE DATOS Y EDA ESTADÍSTICO
 # =============================================================================
 if active_section == "Datos":
-    st.subheader("Auditoría de Higiene de Datos y Diagnóstico Distribucional")
-    st.caption(
-        "Revisión previa al modelado sobre anomalías reales del repositorio: registros duplicados, "
-        "unidades mixtas (`km/kg` vs `kmpl`, `kgm` vs `Nm`), nulos disfrazados (`0.0 kmpl`, `' bhp'`) y motocicletas mezcladas con autos."
-    )
+    st.subheader("Calidad de datos")
+    st.caption("Limpieza, consistencia y distribuci\u00f3n de los registros.")
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
@@ -412,7 +595,7 @@ if active_section == "Datos":
             marginal="box",
             title=f"Distribución Original del Precio ({currency}) — Asimetría Positiva",
             labels={"x": f"Precio ({currency})", "y": "Frecuencia"},
-            color_discrete_sequence=["#765744"],
+            color_discrete_sequence=["#137C73"],
         )
         fig_hist.update_traces(marker_line_color="#FFFFFF", marker_line_width=0.6, opacity=0.88, selector=dict(type="histogram"))
         render_chart(fig_hist, 375)
@@ -424,7 +607,7 @@ if active_section == "Datos":
             marginal="box",
             title="Transformación Logarítmica ln(Precio) — Varianza Estabilizada",
             labels={"x": "ln(Precio en Lakhs)", "y": "Frecuencia"},
-            color_discrete_sequence=["#66746A"],
+            color_discrete_sequence=["#203B57"],
         )
         fig_log.update_traces(marker_line_color="#FFFFFF", marker_line_width=0.6, opacity=0.88, selector=dict(type="histogram"))
         render_chart(fig_log, 375)
@@ -441,7 +624,7 @@ if active_section == "Datos":
                 y=osr,
                 mode="markers",
                 name="Cuantiles Empíricos",
-                marker=dict(color="#765744", size=5, opacity=0.6),
+                marker=dict(color="#137C73", size=5, opacity=0.6),
             )
         )
         line_x = np.array([np.min(osm), np.max(osm)])
@@ -451,7 +634,7 @@ if active_section == "Datos":
                 y=slope * line_x + intercept,
                 mode="lines",
                 name=f"Ajuste Normal (R={r_qq:.3f})",
-                line=dict(color="#B36B52", width=2, dash="dash"),
+                line=dict(color="#A96B57", width=2, dash="dash"),
             )
         )
         fig_qq.update_layout(
@@ -473,21 +656,21 @@ if active_section == "Datos":
             points="outliers",
             title=f"Detección de Valores Extremos (IQR vs Z-Score): {selected_var_label}",
             labels={"y": selected_var_label},
-            color_discrete_sequence=["#77716A"],
+            color_discrete_sequence=["#758397"],
         )
         fig_out.add_hline(
             y=float(up_tukey),
             line_dash="dot",
-            line_color="#B08A68",
+            line_color="#C89748",
             annotation_text="Tukey Q3 + 1.5×IQR",
-            annotation_font_color="#765744",
+            annotation_font_color="#137C73",
         )
         fig_out.add_hline(
             y=float(up_z3),
             line_dash="dash",
-            line_color="#B36B52",
+            line_color="#A96B57",
             annotation_text="Z-Score (+3σ)",
-            annotation_font_color="#653F33",
+            annotation_font_color="#5C4540",
         )
         render_chart(fig_out, 365)
 
@@ -496,11 +679,8 @@ if active_section == "Datos":
 # MÓDULO 2: TASADOR INTELIGENTE (OLS + ALGORITMOS ML)
 # =============================================================================
 elif active_section == "Tasador":
-    st.subheader("Tasador Estadístico con Intervalos de Confianza y Consenso ML")
-    st.caption(
-        "Integra regresión econométrica **OLS log-lineal con corrección de Duan** (intervalos al 95%) "
-        "y ensambles no lineales (**Random Forest** y **HistGradientBoosting**) validados por validación cruzada de 5 pliegues."
-    )
+    st.subheader("Estimaci\u00f3n del veh\u00edculo")
+    st.caption("Estimaci\u00f3n con modelos estad\u00edsticos y de aprendizaje autom\u00e1tico.")
 
     brands_sorted = sorted(d3_df["brand"].unique().tolist())
     default_brand_idx = brands_sorted.index("Hyundai") if "Hyundai" in brands_sorted else 0
@@ -629,7 +809,7 @@ elif active_section == "Tasador":
             y="Factor",
             orientation="h",
             color="Efecto",
-            color_discrete_map={"Aporta Valor": "#66746A", "Resta Valor": "#B36B52"},
+            color_discrete_map={"Aporta Valor": "#137C73", "Resta Valor": "#A96B57"},
             title="Desglose Econométrico sobre el Precio (%)",
             labels={"Efecto_Multiplicador_Pct": "Impacto Multiplicativo (%)", "Factor": ""},
         )
@@ -647,7 +827,7 @@ elif active_section == "Tasador":
             text=cv_df["R2_CV_Promedio"].map(lambda v: f"R² = {v:.3f}"),
             title="Comparativa de Algoritmos (5-Fold Cross-Validation)",
             labels={"R2_CV_Promedio": "R² Promedio fuera de muestra", "Algoritmo": ""},
-            color_discrete_sequence=["#765744"],
+            color_discrete_sequence=["#137C73"],
         )
         fig_cv.update_traces(textposition="inside", insidetextanchor="middle", textfont=dict(color="#FFFFFF", size=11), opacity=0.9)
         fig_cv.update_xaxes(range=[0.70, 0.96])
@@ -691,11 +871,8 @@ elif active_section == "Tasador":
 # MÓDULO 3: ESCÁNER DE OPORTUNIDADES Y DETECTOR DE ANOMALÍAS
 # =============================================================================
 elif active_section == "Oportunidades":
-    st.subheader("Escáner de Oportunidades y Auditoría de Residuales / Distancia de Cook")
-    st.caption(
-        "Contrasta el precio publicado contra su valor justo esperado empleando **Residuales Estudentizados** "
-        "y **Distancia de Cook ($D_i > 4/n$)** para distinguir gangas reales frente a sobreprecios o anomalías."
-    )
+    st.subheader("Oportunidades de mercado")
+    st.caption("Precios publicados frente a valores estimados.")
 
     cat_df = val_suite.scored_catalog.copy()
     cat_df["precio_publicado_div"] = to_money(cat_df["selling_price_lakhs"])
@@ -751,10 +928,10 @@ elif active_section == "Oportunidades":
 
     p1, p2 = st.columns(2)
     color_map_deals = {
-        "Ganga Estadística (Subvaluado)": "#66746A",
-        "Precio Justo de Mercado": "#A9A39A",
-        "Sobreprecio (Sobrevaluado)": "#B08A68",
-        "Anomalía / Revisión Mecánica": "#B36B52",
+        "Ganga Estadística (Subvaluado)": "#203B57",
+        "Precio Justo de Mercado": "#ADB8BF",
+        "Sobreprecio (Sobrevaluado)": "#C89748",
+        "Anomalía / Revisión Mecánica": "#A96B57",
     }
     sample_scatter = (
         filtered_deals.sample(min(len(filtered_deals), 1800), random_state=42)
@@ -787,7 +964,7 @@ elif active_section == "Oportunidades":
                     y=[0, max_axis],
                     mode="lines",
                     name="Equidad 45°",
-                    line=dict(color="#514A43", dash="dash", width=1.4),
+                    line=dict(color="#203B57", dash="dash", width=1.4),
                 )
             )
             compact_deal_legend(fig_sc)
@@ -816,15 +993,15 @@ elif active_section == "Oportunidades":
             fig_cook.add_hline(
                 y=val_suite.model_metrics["cook_threshold"],
                 line_dash="dot",
-                line_color="#B36B52",
+                line_color="#A96B57",
                 annotation_text="Umbral 4/n",
-                annotation_font_color="#653F33",
+                annotation_font_color="#5C4540",
             )
-            fig_cook.add_vline(x=-0.85, line_dash="dash", line_color="#66746A")
-            fig_cook.add_vline(x=0.85, line_dash="dash", line_color="#B08A68")
+            fig_cook.add_vline(x=-0.85, line_dash="dash", line_color="#203B57")
+            fig_cook.add_vline(x=0.85, line_dash="dash", line_color="#C89748")
             render_chart(fig_cook, 400)
 
-    st.markdown("#### Mejores Oportunidades Detectadas (Ordenadas por Ahorro)")
+    st.markdown("#### Oportunidades por ahorro")
     top_table = bargains_df[
         [
             "name",
@@ -869,11 +1046,8 @@ elif active_section == "Oportunidades":
 # MÓDULO 4: SIMULADOR ACTUARIAL DE DEPRECIACIÓN (DEPRECIALAB)
 # =============================================================================
 elif active_section == "Depreciacion":
-    st.subheader("DepreciaLab — Curvas Actuariales de Retención y Punto Óptimo de Compra")
-    st.caption(
-        "Modela la relación exacta `Present_Price` vs `Selling_Price` de `car data.csv` mediante **regresión exponencial** "
-        "$V(t) = V_0 \\cdot \\alpha e^{-\\lambda t}$, análisis marginal y **correlación parcial**."
-    )
+    st.subheader("Depreciaci\u00f3n y reventa")
+    st.caption("Evoluci\u00f3n del valor y proyecci\u00f3n de reventa.")
 
     d_k1, d_k2, d_k3, d_k4 = st.columns(4)
     with d_k1:
@@ -913,7 +1087,7 @@ elif active_section == "Depreciacion":
                 mode="markers",
                 name="Observaciones",
                 text=d1_df["Car_Name"],
-                marker=dict(color="#A9A39A", size=6.5, opacity=0.6),
+                marker=dict(color="#ADB8BF", size=6.5, opacity=0.6),
             )
         )
         fig_dep.add_trace(
@@ -922,7 +1096,7 @@ elif active_section == "Depreciacion":
                 y=curve_df["retention_pct"],
                 mode="lines",
                 name="Curva Exponencial V(t)/V₀",
-                line=dict(color="#765744", width=2.8),
+                line=dict(color="#137C73", width=2.8),
             )
         )
         fig_dep.add_trace(
@@ -931,19 +1105,19 @@ elif active_section == "Depreciacion":
                 y=curve_df["marginal_annual_drop_pct"],
                 mode="lines",
                 name="Pérdida Marginal Anual |dV/dt| (%)",
-                line=dict(color="#B08A68", width=2, dash="dot"),
+                line=dict(color="#C89748", width=2, dash="dot"),
             )
         )
         sweet_x = dep_suite["sweet_spot_age"]
         fig_dep.add_vrect(
             x0=max(sweet_x - 0.8, 0.5),
             x1=sweet_x + 0.8,
-            fillcolor="#66746A",
+            fillcolor="#203B57",
             opacity=0.10,
             line_width=0,
             annotation_text=f"Zona Óptima ({sweet_x:.1f} años)",
             annotation_position="top right",
-            annotation_font_color="#66746A",
+            annotation_font_color="#203B57",
         )
         fig_dep.update_layout(
             title="Curva Actuarial de Retención y Zona Óptima de Compra",
@@ -978,7 +1152,7 @@ elif active_section == "Depreciacion":
         render_chart(fig_seg, 345)
 
     st.markdown("---")
-    st.markdown("#### Proyector Personalizado de Reventa Futura (Intervalo 95%)")
+    st.markdown("#### Proyecci\u00f3n de reventa")
     sim_c1, sim_c2 = st.columns([1.0, 1.45])
     with sim_c1:
         default_car_val = float(convert_from_lakhs(5.5, currency, custom_factor))
@@ -1031,8 +1205,8 @@ elif active_section == "Depreciacion":
                 x=pd.concat([proj_plot["anio_proyeccion"], proj_plot["anio_proyeccion"][::-1]]),
                 y=pd.concat([proj_plot["high_div"], proj_plot["low_div"][::-1]]),
                 fill="toself",
-                fillcolor="rgba(37, 99, 235, 0.10)",
-                line=dict(color="rgba(37, 99, 235, 0.22)", width=1),
+                fillcolor="rgba(19, 124, 115, 0.12)",
+                line=dict(color="rgba(19, 124, 115, 0.24)", width=1),
                 name="Intervalo 95%",
             )
         )
@@ -1042,8 +1216,8 @@ elif active_section == "Depreciacion":
                 y=proj_plot["val_div"],
                 mode="lines+markers",
                 name=f"Valor Esperado ({currency})",
-                line=dict(color="#765744", width=2.8),
-                marker=dict(size=7, color="#765744"),
+                line=dict(color="#137C73", width=2.8),
+                marker=dict(size=7, color="#137C73"),
             )
         )
         fig_proj.update_layout(
@@ -1091,16 +1265,13 @@ elif active_section == "Depreciacion":
 # MÓDULO 5: LABORATORIO AUTOMÁTICO DE HIPÓTESIS E INFERENCIA
 # =============================================================================
 elif active_section == "Hipotesis":
-    st.subheader("Laboratorio Automático de Pruebas de Hipótesis e Inferencia")
-    st.caption(
-        "Verifica automáticamente los supuestos de **Normalidad (Shapiro-Wilk)** y **Homocedasticidad (Levene)** "
-        "para seleccionar entre pruebas paramétricas y no paramétricas ($\\alpha = 0.05$)."
-    )
+    st.subheader("An\u00e1lisis estad\u00edstico")
+    st.caption("Contraste de grupos, variables y tendencias.")
 
     hyp_mode = st.radio(
         "Selecciona el tipo de contraste estadístico:",
         options=[
-            "Contraste de 2 Grupos (t-Student / Welch vs Mann-Whitney U)",
+            "Dos grupos",
             "Contraste Multigrupo + Factorial (ANOVA 1 y 2 Vías / Kruskal-Wallis + Tukey HSD)",
             "Asociación de Variables Categóricas (Chi-Cuadrada χ² + V de Cramér)",
         ],
@@ -1180,7 +1351,7 @@ elif active_section == "Hipotesis":
                 points=False,
                 title=f"Distribución Comparada: {ga} vs {gb}",
                 labels={g_col: "Grupo", "plot_val": f"Valor ({currency})" if is_money else "Porcentaje (%)"},
-                color_discrete_sequence=["#765744", "#66746A"],
+                color_discrete_sequence=["#137C73", "#203B57"],
             )
             render_chart(fig_v, 370)
 
@@ -1276,7 +1447,7 @@ elif active_section == "Hipotesis":
                 ct_pct.round(1),
                 text_auto=True,
                 aspect="auto",
-                color_continuous_scale="Blues",
+                color_continuous_scale=["#EDF4F3", "#8FBDB6", "#137C73", "#203B57"],
                 title=f"Distribución Condicional (% por fila): {ca} → {cb}",
                 labels=dict(x=cb, y=ca, color="% Fila"),
             )
@@ -1285,3 +1456,179 @@ elif active_section == "Hipotesis":
             st.markdown("###### Tabla de Frecuencias Observadas")
             ct_reset = chi_res["contingency_table"].reset_index()
             render_clean_table(ct_reset)
+
+
+
+elif active_section == "Metodos":
+    st.subheader("C\u00f3mo se usa la estad\u00edstica")
+    st.caption("Gu\u00eda paso a paso de los c\u00e1lculos que hay detr\u00e1s de cada m\u00f3dulo.")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown(
+            """
+            <div class="method-callout">
+              <div class="method-kicker">Nivel de significancia</div>
+              <b>&alpha; = 0.05</b> en las pruebas de hip\u00f3tesis. Es el umbral de referencia para evaluar evidencia contra la hip\u00f3tesis nula; por s\u00ed solo no mide el tama\u00f1o ni la importancia pr\u00e1ctica de un efecto.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with right:
+        st.markdown(
+            """
+            <div class="method-callout-muted">
+              <div class="method-kicker">Alfa de Cronbach</div>
+              <b>No calculado: no aplica a los datos actuales.</b> No es pertinente para las variables de veh\u00edculos. El apartado Encuesta lo calcula por dimensi\u00f3n cuando se cargan respuestas. En la f\u00f3rmula, k es el n\u00famero de reactivos.<br><code>&alpha;<sub>C</sub> = [k/(k&minus;1)] &middot; [1 &minus; (&sum;&sigma;<sub>i</sub><sup>2</sup> / &sigma;<sub>T</sub><sup>2</sup>)]</code>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("#### Recorrido por los m\u00f3dulos")
+    with st.expander("1. Datos: limpieza y diagn\u00f3stico", expanded=True):
+        st.markdown(
+            """
+            1. Elimina duplicados, identifica motocicletas y estandariza unidades y valores inv\u00e1lidos.
+            2. En el cat\u00e1logo v3, imputa datos mec\u00e1nicos faltantes con la mediana por combustible y transmisi\u00f3n; si falta ese grupo, usa la mediana general.
+            3. Construye variables derivadas como antig\u00fcedad, logaritmo de precio, retenci\u00f3n y depreciaci\u00f3n.
+            4. Resume la distribuci\u00f3n y explora extremos con histogramas, diagramas de caja y Q-Q.
+
+            **M\u00e9todos:** media, mediana, desviaci\u00f3n est\u00e1ndar, IC del 95%, IQR, asimetr\u00eda, curtosis, Shapiro-Wilk, D'Agostino K\u00b2, criterio de Tukey (1.5\u00d7IQR) y Z-score (&plusmn;3).
+            """
+        )
+
+    with st.expander("2. Tasador: estimaci\u00f3n y validaci\u00f3n", expanded=False):
+        st.markdown(
+            """
+            1. Usa las caracter\u00edsticas del veh\u00edculo y modela el precio en escala logar\u00edtmica.
+            2. Ajusta una regresi\u00f3n OLS y corrige la vuelta a la escala de precio con el factor de Duan.
+            3. Compara OLS, Ridge, Lasso, Random Forest e HistGradientBoosting con validaci\u00f3n cruzada de 5 particiones.
+            4. Para una valuaci\u00f3n individual, combina OLS (40%), Random Forest (30%) y Boosting (30%); presenta intervalos de confianza y predicci\u00f3n al 95%.
+
+            **M\u00e9todos:** regresi\u00f3n lineal m\u00faltiple, regularizaci\u00f3n L1/L2, ensambles, R\u00b2, RMSE, MAE, intervalos al 95%, p-valores, factor de inflaci\u00f3n de varianza (VIF) y contribuciones multiplicativas.
+            """
+        )
+
+    with st.expander("3. Mercado: detecci\u00f3n de oportunidades", expanded=False):
+        st.markdown(
+            """
+            1. Estima un precio de referencia para cada auto del cat\u00e1logo.
+            2. En el cat\u00e1logo combina OLS (45%) y HistGradientBoosting (55%); compara la referencia con el precio publicado y calcula ahorro o sobreprecio.
+            3. Usa residuales estudentizados y distancia de Cook para se\u00f1alar observaciones influyentes que requieren revisi\u00f3n.
+            4. Ordena y filtra los resultados para facilitar la b\u00fasqueda de oportunidades.
+
+            **M\u00e9todos:** modelo econom\u00e9trico y de boosting, residuales estudentizados, distancia de Cook y reglas de clasificaci\u00f3n por desviaci\u00f3n respecto al precio estimado. Las alertas son indicadores para revisar el anuncio, no una confirmaci\u00f3n de fraude o error.
+            """
+        )
+
+    with st.expander("4. Depreciaci\u00f3n: curvas, proyecciones y correlaciones", expanded=False):
+        st.markdown(
+            """
+            1. Calcula la retenci\u00f3n del valor respecto al precio nuevo.
+            2. Ajusta una curva exponencial y deriva la tasa anual y la p\u00e9rdida marginal.
+            3. Estima escenarios de reventa con edad, kilometraje, combustible y transmisi\u00f3n; muestra una banda aproximada al 95% bajo el modelo.
+            4. Contrasta correlaciones simples con correlaciones parciales que controlan la otra variable.
+
+            **M\u00e9todos:** regresi\u00f3n exponencial no lineal, regresi\u00f3n log-lineal, intervalos proyectados, correlaci\u00f3n de Pearson, rho de Spearman y correlaci\u00f3n parcial. El punto de compra sugerido combina p\u00e9rdida marginal estimada e \u00edndice modelado de desgaste.
+            """
+        )
+
+    with st.expander("5. An\u00e1lisis estad\u00edstico: contraste de hip\u00f3tesis", expanded=False):
+        st.markdown(
+            """
+            1. Selecciona dos grupos, varios grupos o dos variables categ\u00f3ricas.
+            2. Revisa normalidad con Shapiro-Wilk y homogeneidad de varianzas con Levene cuando corresponde.
+            3. Elige o compara pruebas param\u00e9tricas y no param\u00e9tricas seg\u00fan el contraste.
+            4. Interpreta el p-valor junto con el tama\u00f1o del efecto y el contexto del problema.
+
+            **M\u00e9todos:** t de Student/Welch, U de Mann-Whitney, ANOVA de una y dos v\u00edas (con interacci\u00f3n cuando hay datos en todas las celdas), Kruskal-Wallis, Tukey HSD, chi-cuadrada y V de Cram\u00e9r; d de Cohen, correlaci\u00f3n biserial de rangos, eta cuadrada y epsilon cuadrada.
+            """
+        )
+
+    st.markdown("#### Aclaraci\u00f3n sobre los dos alfa")
+    st.markdown(
+        "**Alfa de significancia (&alpha; = 0.05)** es el umbral usado en las pruebas inferenciales. "
+        "**Alfa de Cronbach** es un coeficiente de consistencia interna para escalas con varios reactivos. "
+        "Comparten el nombre, pero miden cosas distintas; el segundo se calcula en Encuesta al cargar respuestas del cuestionario."
+    )
+
+elif active_section == "Encuesta":
+    st.subheader("Cuestionario de evaluaci\u00f3n")
+    st.caption("Instrumento piloto para evaluar la experiencia de uso, la utilidad y la comprensi\u00f3n del sistema.")
+    st.warning("Es una propuesta creada para esta aplicaci\u00f3n; antes de usarla como instrumento formal, realiza una prueba piloto y revisa que las preguntas representen cada dimensi\u00f3n.")
+
+    st.markdown(
+        "Responde despu\u00e9s de explorar **Datos, Tasador, Mercado, Depreciaci\u00f3n y An\u00e1lisis estad\u00edstico**. "
+        "Usa la misma escala en todas las preguntas: **1 = totalmente en desacuerdo** y **5 = totalmente de acuerdo**. "
+        "Cada grupo mide una dimensi\u00f3n distinta; el alfa se calcula por separado para cada grupo."
+    )
+    for scale_name, items in SURVEY_SCALES.items():
+        with st.expander(f"{scale_name} ({len(items)} preguntas)", expanded=True):
+            for item_code, question in items:
+                st.markdown(f"- **{item_code}** | {question}")
+
+    template_columns = ["respuesta_id"] + [code for items in SURVEY_SCALES.values() for code, _ in items]
+    template_csv = pd.DataFrame(columns=template_columns).to_csv(index=False).encode("utf-8-sig")
+    st.download_button(
+        "Descargar plantilla CSV",
+        data=template_csv,
+        file_name="cuestionario_autovaluador.csv",
+        mime="text/csv",
+        key="survey_template_download",
+    )
+    st.caption("La plantilla no solicita datos personales. En Google Forms, usa los codigos como encabezados o renombra las columnas del CSV exportado antes de cargarlo.")
+
+    uploaded_survey = st.file_uploader("Cargar respuestas en CSV", type=["csv"], key="survey_responses_upload")
+    if uploaded_survey is not None:
+        try:
+            survey_df = pd.read_csv(uploaded_survey)
+        except Exception as exc:
+            st.error(f"No se pudo leer el CSV: {exc}")
+        else:
+            required_items = [code for items in SURVEY_SCALES.values() for code, _ in items]
+            missing_columns = [column for column in required_items if column not in survey_df.columns]
+            if missing_columns:
+                st.error("Faltan columnas requeridas: " + ", ".join(missing_columns))
+            elif survey_df.empty:
+                st.info("La plantilla aun no tiene respuestas.")
+            else:
+                st.markdown("#### Resultados de consistencia interna")
+                scale_results = []
+                detail_results = []
+                for scale_name, items in SURVEY_SCALES.items():
+                    item_codes = [code for code, _ in items]
+                    result = analyze_cronbach_scale(survey_df[item_codes])
+                    scale_results.append((scale_name, result))
+                    detail = result["diagnostics"].copy()
+                    detail.insert(0, "Escala", scale_name)
+                    detail_results.append(detail)
+
+                metric_cols = st.columns(len(scale_results))
+                for col, (scale_name, result) in zip(metric_cols, scale_results):
+                    alpha_value = result["alpha"]
+                    with col:
+                        st.metric(
+                            scale_name,
+                            f"{alpha_value:.3f}" if alpha_value is not None else "Sin resultado",
+                            f"{result['complete_n']} respuestas completas",
+                            help="Alfa de Cronbach calculado solo con casos completos de esta escala.",
+                        )
+
+                invalid_total = sum(result["invalid_n"] for _, result in scale_results)
+                incomplete_total = sum(result["incomplete_n"] for _, result in scale_results)
+                if invalid_total:
+                    st.warning(f"Se detectaron respuestas no numericas o fuera del rango 1 a 5 en {invalid_total} casos de escala; se excluyeron del calculo.")
+                if incomplete_total:
+                    st.caption(f"Se omitieron {incomplete_total} casos incompletos por escala.")
+
+                st.markdown("##### Diagnostico por pregunta")
+                diagnostic_df = pd.concat(detail_results, ignore_index=True)
+                diagnostic_df["Correlaci\u00f3n con resto de la escala"] = diagnostic_df["Correlaci\u00f3n con resto de la escala"].map(
+                    lambda value: "-" if pd.isna(value) else f"{value:.3f}"
+                )
+                diagnostic_df["Alfa si se retira"] = diagnostic_df["Alfa si se retira"].map(
+                    lambda value: "-" if pd.isna(value) else f"{value:.3f}"
+                )
+                render_clean_table(diagnostic_df)
+                st.caption("Interpreta estos indicadores como apoyo, no como una regla automatica para borrar preguntas. El alfa no demuestra por si solo que la escala tenga una sola dimension.")
